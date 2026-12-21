@@ -1,6 +1,8 @@
 # Compiled binaries (distributed via GitHub Releases)
 *.exe
 *.dll
+*.dll.a
+*.lib
 *.pdb
 
 # User-specific local configuration
