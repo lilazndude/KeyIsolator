@@ -1,0 +1,13 @@
+# Compiled binaries (distributed via GitHub Releases)
+*.exe
+*.dll
+*.pdb
+
+# User-specific local configuration
+keyisolator.config.json
+*.user
+
+# Build artifacts / IDE folders
+bin/
+obj/
+.vs/
