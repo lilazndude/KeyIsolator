@@ -10,7 +10,7 @@ A free, portable, zero-dependency Windows utility that turns any **second USB ke
 
 ## Features
 
-* **Per-Keyboard Isolation (No Kernel Drivers):** Separates your second keyboard from your main typing keyboard using Windows Raw Input (`WM_INPUT`) + a Low-Level Keyboard Hook (`WH_KEYBOARD_LL`). No Interception driver required.
+* **Per-Keyboard Isolation (USB & Bluetooth, No Kernel Drivers):** Uses a dedicated high-priority Windows Raw Input (`WM_INPUT` + hot-plug `RIDEV_DEVNOTIFY`) thread paired with an embedded 13 KB native `WH_KEYBOARD` + `WH_GETMESSAGE` hook DLL (`KeyIsolatorHook64.dll`) via lock-free shared memory. Works with both USB and Bluetooth keyboards—no Interception driver required.
 * **Direct VoiceMeeter MacroButtons Support (Buttons 1–80):** Talks directly to `VoicemeeterRemote64.dll` via `VBVMR_MacroButton_SetStatus`—zero fake keystrokes, zero `Ctrl`/`Shift`/`Alt` modifier collisions while gaming, and supports **Push/Hold**, **Pulse (80ms one-shot)**, and **Toggle** modes.
 * **Universal Soundboard Hotkeys (96 `F13`–`F24` Combos):** One-click 80-key preset using `F13`–`F24` + `Shift`/`Ctrl`/`Alt` (defaults to Right modifiers `RShift`/`RCtrl`/`RAlt` to avoid clashing with left-hand game binds). Works with **Soundpad**, **Voicemod**, **OBS**, **Discord Soundboard**, etc.
 * **Mix & Match Per Key:** Customize any individual key to fire a VoiceMeeter MacroButton (`1`–`80`), send an `F13`–`F24` hotkey, or simply block the key.
@@ -96,6 +96,7 @@ If you don't use VoiceMeeter (or want to share this with friends who use another
 
 * **Emergency Pause (Always Available):** Press **`Ctrl + Alt + Shift + Pause`** on *any* keyboard to immediately turn isolation off.
 * **Jump to / Add Any Key:** Click **`Capture Key...`** and tap any key on your second keyboard to jump straight to its row (or automatically add it if it isn't in the list yet).
+* **Verify Both Keyboards Live:** Check **`Monitor all KBs`** to see every keypress from both keyboards labeled with its device name (`[ISOLATED]` vs `[OTHER]`) in the Live Activity Log.
 * **Share Your Layout:** Click **`Export JSON`** to save your labels and mappings, and send the `.json` file alongside `KeyIsolator.exe` so friends can load it via **`Import JSON`**.
 * **Start Minimized with Windows:**
   1. Press `Win + R`, type `shell:startup`, and press Enter.
@@ -122,7 +123,8 @@ Because KeyIsolator runs purely in Windows user-mode:
 | :--- | :--- |
 | `Program.cs` | Single-instance entry point & `--minimized` startup flag |
 | `NativeMethods.cs` | Win32 P/Invoke definitions (Raw Input, `WH_KEYBOARD_LL`, `SendInput`, device name lookup) |
-| `KeyboardIsolator.cs` | Synchronous `WM_INPUT` ↔ `WH_KEYBOARD_LL` correlation, blocking, fail-safe & `SendInput` dispatcher |
+| `KeyboardIsolator.cs` | Dedicated high-priority `WM_INPUT` thread, lock-free shared memory ring buffer, auto-extracted hook DLL loader & `SendInput` dispatcher |
+| `hook_dll/keyisolator_hook.rs` | 13 KB `no_std` native x64 `WH_KEYBOARD` + `WH_GETMESSAGE` hook DLL (embedded inside `KeyIsolator.exe`) |
 | `VoicemeeterBridge.cs` | Zero-dependency dynamic loader for `VoicemeeterRemote64.dll` (MacroButtons 1–80) |
 | `KeyCatalog.cs` | Hardware scan-code key catalog (91 keys), 96 `F13`–`F24` hotkey combos & 80-key presets |
 | `Config.cs` | Portable JSON configuration loader/saver (`keyisolator.config.json`) |

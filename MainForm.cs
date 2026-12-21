@@ -47,6 +47,7 @@ namespace KeyIsolator
         private CheckBox _chkIgnoreRepeat;
         private CheckBox _chkRightMods;
         private CheckBox _chkMinimizeTray;
+        private CheckBox _chkLogAllKeyboards;
         private ComboBox _cmbVmMode;
 
         // Grid & filter
@@ -94,6 +95,7 @@ namespace KeyIsolator
             _isolator.KeyCaptured += OnKeyCaptured;
             _isolator.LogMessage += AppendLog;
             _isolator.FailsafeTriggered += OnFailsafeTriggered;
+            _isolator.DevicesChanged += RefreshKeyboardList;
             _isolator.Start();
 
             RefreshKeyboardList();
@@ -109,15 +111,6 @@ namespace KeyIsolator
             {
                 Hide();
             }
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == NativeMethods.WM_INPUT && _isolator != null)
-            {
-                _isolator.ProcessRawInputMessage(m.LParam);
-            }
-            base.WndProc(ref m);
         }
 
         private void InitializeUi()
@@ -251,20 +244,25 @@ namespace KeyIsolator
             _txtSearch.HandleCreated += (s, e) => NativeMethods.SendMessage(_txtSearch.Handle, 0x1501, new IntPtr(1), "Filter keys or labels...");
             _txtSearch.TextChanged += (s, e) => RefreshGrid();
 
-            _chkBlockUnmapped = new CheckBox { Text = "Block unmapped keys", ForeColor = FgText, AutoSize = true, Location = new Point(12, 41) };
-            _chkIgnoreRepeat = new CheckBox { Text = "Ignore held repeat", ForeColor = FgText, AutoSize = true, Location = new Point(172, 41) };
-            _chkRightMods = new CheckBox { Text = "Use Right Ctrl/Alt/Shift", ForeColor = FgText, AutoSize = true, Location = new Point(316, 41) };
-            _chkMinimizeTray = new CheckBox { Text = "Minimize to tray", ForeColor = FgText, AutoSize = true, Location = new Point(482, 41) };
+            _chkBlockUnmapped = new CheckBox { Text = "Block unmapped", ForeColor = FgText, AutoSize = true, Location = new Point(12, 41) };
+            _chkIgnoreRepeat = new CheckBox { Text = "Ignore repeat", ForeColor = FgText, AutoSize = true, Location = new Point(140, 41) };
+            _chkRightMods = new CheckBox { Text = "Right Ctrl/Alt/Shift", ForeColor = FgText, AutoSize = true, Location = new Point(254, 41) };
+            _chkMinimizeTray = new CheckBox { Text = "Tray minimize", ForeColor = FgText, AutoSize = true, Location = new Point(394, 41) };
+            _chkLogAllKeyboards = new CheckBox { Text = "Monitor all KBs", ForeColor = AccentAmber, AutoSize = true, Location = new Point(504, 41) };
+            _chkLogAllKeyboards.CheckedChanged += (s, e) =>
+            {
+                if (_isolator != null) _isolator.DebugLogAllKeyboards = _chkLogAllKeyboards.Checked;
+            };
 
-            var lblVmMode = new Label { Text = "VM Trigger:", ForeColor = FgMuted, AutoSize = true, Location = new Point(618, 42) };
+            var lblVmMode = new Label { Text = "VM Trigger:", ForeColor = FgMuted, AutoSize = true, Location = new Point(628, 42) };
             _cmbVmMode = new ComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 BackColor = BgInput,
                 ForeColor = FgText,
                 FlatStyle = FlatStyle.Flat,
-                Location = new Point(698, 39),
-                Width = 175
+                Location = new Point(706, 39),
+                Width = 185
             };
             _cmbVmMode.Items.AddRange(new object[] { "Push / Hold (Down=1, Up=0)", "Pulse Tap (80ms one-shot)", "Toggle (Flip ON / OFF)" });
 
@@ -278,7 +276,7 @@ namespace KeyIsolator
             grpControls.Controls.AddRange(new Control[]
             {
                 _btnPresetVm80, _btnPresetHotkey80, _btnCaptureKey, _btnImport, _btnExport, _txtSearch,
-                _chkBlockUnmapped, _chkIgnoreRepeat, _chkRightMods, _chkMinimizeTray, lblVmMode, _cmbVmMode
+                _chkBlockUnmapped, _chkIgnoreRepeat, _chkRightMods, _chkMinimizeTray, _chkLogAllKeyboards, lblVmMode, _cmbVmMode
             });
             pnlControls.Controls.Add(grpControls);
 

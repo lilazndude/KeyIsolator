@@ -1,18 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using System.Text;
 using Microsoft.Win32;
 
 namespace KeyIsolator
 {
     internal static class NativeMethods
     {
+        public const int WM_INPUT_DEVICE_CHANGE = 0x00FE;
         public const int WM_INPUT = 0x00FF;
         public const int WM_KEYDOWN = 0x0100;
         public const int WM_KEYUP = 0x0101;
         public const int WM_SYSKEYDOWN = 0x0104;
         public const int WM_SYSKEYUP = 0x0105;
+
+        public const int GIDC_ARRIVAL = 1;
+        public const int GIDC_REMOVAL = 2;
 
         public const int WH_KEYBOARD_LL = 13;
         public const uint LLKHF_EXTENDED = 0x01;
@@ -22,6 +25,7 @@ namespace KeyIsolator
         public const uint RID_INPUT = 0x10000003;
         public const uint RIDI_DEVICENAME = 0x20000007;
         public const uint RIDEV_INPUTSINK = 0x00000100;
+        public const uint RIDEV_DEVNOTIFY = 0x00002000;
         public const uint RIM_TYPEKEYBOARD = 1;
 
         public const ushort RI_KEY_MAKE = 0;
@@ -29,14 +33,15 @@ namespace KeyIsolator
         public const ushort RI_KEY_E0 = 2;
         public const ushort RI_KEY_E1 = 4;
 
-        public const uint PM_REMOVE = 0x0001;
-
         public const uint INPUT_KEYBOARD = 1;
         public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         public const uint KEYEVENTF_KEYUP = 0x0002;
-        public const uint KEYEVENTF_SCANCODE = 0x0008;
 
-        // Unique marker tagged onto our own SendInput events so our hook ignores them.
+        public const uint PAGE_READWRITE = 0x04;
+        public const uint FILE_MAP_ALL_ACCESS = 0xF001F;
+        public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        public static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
+
         public static readonly IntPtr MAGIC_EXTRA_INFO = new IntPtr(0x4B49534F); // "KISO"
 
         public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -95,24 +100,6 @@ namespace KeyIsolator
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        public struct POINT
-        {
-            public int x;
-            public int y;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct MSG
-        {
-            public IntPtr hwnd;
-            public uint message;
-            public IntPtr wParam;
-            public IntPtr lParam;
-            public uint time;
-            public POINT pt;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
         public struct INPUT
         {
             public uint type;
@@ -154,6 +141,18 @@ namespace KeyIsolator
             public uint uMsg;
             public ushort wParamL;
             public ushort wParamH;
+        }
+
+        // Must match hook_dll/keyisolator_hook.rs byte-for-byte (32 bytes)
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RawEventSlot
+        {
+            public ulong seq;
+            public ulong tick_ms;
+            public uint vk;
+            public uint scan_code;
+            public uint flags;
+            public uint reserved;
         }
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -201,15 +200,6 @@ namespace KeyIsolator
             IntPtr wParam,
             IntPtr lParam);
 
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool PeekMessage(
-            out MSG lpMsg,
-            IntPtr hWnd,
-            uint wMsgFilterMin,
-            uint wMsgFilterMax,
-            uint wRemoveMsg);
-
         [DllImport("user32.dll", SetLastError = true)]
         public static extern uint SendInput(
             uint nInputs,
@@ -221,6 +211,17 @@ namespace KeyIsolator
 
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr GetModuleHandle(string lpModuleName);
@@ -235,12 +236,33 @@ namespace KeyIsolator
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool FreeLibrary(IntPtr hModule);
 
-        [DllImport("user32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("kernel32.dll")]
+        public static extern ulong GetTickCount64();
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateFileMapping(
+            IntPtr hFile,
+            IntPtr lpFileMappingAttributes,
+            uint flProtect,
+            uint dwMaximumSizeHigh,
+            uint dwMaximumSizeLow,
+            string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr MapViewOfFile(
+            IntPtr hFileMappingObject,
+            uint dwDesiredAccess,
+            uint dwFileOffsetHigh,
+            uint dwFileOffsetLow,
+            UIntPtr dwNumberOfBytesToMap);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
 
         public static string GetRawDevicePath(IntPtr hDevice)
         {
@@ -262,20 +284,25 @@ namespace KeyIsolator
             }
         }
 
-        /// <summary>
-        /// Extracts a stable device identifier (class + hardware ID + instance) that survives reboots
-        /// and resolves a human-friendly description from HKLM\SYSTEM\CurrentControlSet\Enum.
-        /// </summary>
+        public static bool IsBluetoothPath(string rawDevicePath)
+        {
+            if (string.IsNullOrEmpty(rawDevicePath)) return false;
+            return rawDevicePath.IndexOf("00001124-0000-1000-8000-00805F9B34FB", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   rawDevicePath.IndexOf("BTHENUM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   rawDevicePath.IndexOf("BTHLEDEVICE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   rawDevicePath.IndexOf("00001812-0000-1000-8000-00805F9B34FB", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         public static string GetFriendlyDeviceName(string rawDevicePath)
         {
             if (string.IsNullOrEmpty(rawDevicePath))
                 return "Unknown Keyboard";
 
-            // Typical raw path: \\?\HID#VID_046D&PID_C31C&MI_00#7&1a2b3c4d&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
             string trimmed = rawDevicePath;
             if (trimmed.StartsWith(@"\\?\")) trimmed = trimmed.Substring(4);
             string[] parts = trimmed.Split('#');
             string vidPid = ExtractVidPid(rawDevicePath);
+            bool isBt = IsBluetoothPath(rawDevicePath);
 
             if (parts.Length >= 3)
             {
@@ -291,13 +318,16 @@ namespace KeyIsolator
                             string label = !string.IsNullOrWhiteSpace(friendly) ? friendly : desc;
                             if (!string.IsNullOrWhiteSpace(label))
                             {
-                                // Strip "@inf,section;Actual Name" prefix if present
                                 int semi = label.LastIndexOf(';');
                                 if (semi >= 0 && semi + 1 < label.Length)
                                     label = label.Substring(semi + 1);
                                 label = label.Trim();
-                                if (!string.IsNullOrEmpty(vidPid))
-                                    return string.Format("{0} ({1})", label, vidPid);
+
+                                if (isBt && label.IndexOf("Bluetooth", StringComparison.OrdinalIgnoreCase) < 0)
+                                    label += " (Bluetooth)";
+                                else if (!string.IsNullOrEmpty(vidPid))
+                                    label = string.Format("{0} ({1})", label, vidPid);
+
                                 return label;
                             }
                         }
@@ -309,9 +339,8 @@ namespace KeyIsolator
                 }
             }
 
-            if (!string.IsNullOrEmpty(vidPid))
-                return "HID Keyboard (" + vidPid + ")";
-
+            if (isBt) return "Bluetooth HID Keyboard";
+            if (!string.IsNullOrEmpty(vidPid)) return "HID Keyboard (" + vidPid + ")";
             if (rawDevicePath.IndexOf("RDP", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "Remote Desktop Virtual Keyboard";
 
@@ -331,9 +360,6 @@ namespace KeyIsolator
             return string.Empty;
         }
 
-        /// <summary>
-        /// Enumerates all currently connected Raw Input keyboard devices.
-        /// </summary>
         public static List<KeyboardDeviceInfo> EnumerateKeyboards()
         {
             var result = new List<KeyboardDeviceInfo>();

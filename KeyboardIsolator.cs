@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -9,46 +11,79 @@ namespace KeyIsolator
 {
     internal sealed class KeyboardIsolator : IDisposable
     {
-        private struct RawKeyRecord
-        {
-            public IntPtr DeviceHandle;
-            public string DevicePath;
-            public ushort ScanCode;
-            public bool IsExtended;
-            public ushort VKey;
-            public bool IsUp;
-            public long TimestampTicks;
-        }
+        // Shared memory layout matching hook_dll/keyisolator_hook.rs
+        private const string SharedMemoryName = @"Local\KeyIsolator_SharedState_v1";
+        private const uint SharedMagic = 0x4B49534F; // "KISO"
+        private const int RingSize = 64;
+        private const int HeaderBytes = 32;
+        private const int SlotBytes = 32;
+        private const int SharedTotalBytes = HeaderBytes + RingSize * SlotBytes;
+
+        private const uint FlagExtended = 1u << 0;
+        private const uint FlagUp = 1u << 1;
+        private const uint FlagBlock = 1u << 2;
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int InstallGlobalHooksDelegate(out IntPtr outKbHook, out IntPtr outMsgHook);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void UninstallGlobalHooksDelegate(IntPtr kbHook, IntPtr msgHook);
 
         private readonly Control _hostControl;
-        private readonly IntPtr _hwnd;
         private readonly VoicemeeterBridge _vmBridge;
-        private AppConfig _config;
+        private volatile AppConfig _config;
 
-        private NativeMethods.LowLevelKeyboardProc _hookProcDelegate;
-        private IntPtr _hookHandle = IntPtr.Zero;
+        // Shared memory state read by KeyIsolatorHook64.dll across all 64-bit desktop apps
+        private IntPtr _mapHandle = IntPtr.Zero;
+        private IntPtr _sharedPtr = IntPtr.Zero;
+        private ulong _seqCounter;
 
+        // Native global hook DLL (WH_KEYBOARD + WH_GETMESSAGE)
+        private IntPtr _hookDllHandle = IntPtr.Zero;
+        private IntPtr _kbHookHandle = IntPtr.Zero;
+        private IntPtr _msgHookHandle = IntPtr.Zero;
+        private UninstallGlobalHooksDelegate _uninstallHooks;
+
+        // Read-only WH_KEYBOARD_LL solely for emergency Ctrl+Alt+Shift+Pause fail-safe (never blocks WM_INPUT)
+        private NativeMethods.LowLevelKeyboardProc _failsafeHookDelegate;
+        private IntPtr _failsafeHookHandle = IntPtr.Zero;
+
+        // High-priority dedicated Raw Input message-pump thread
+        private Thread _rawThread;
+        private RawInputWindow _rawWindow;
+        private readonly ManualResetEventSlim _rawThreadReady = new ManualResetEventSlim(false);
+        private volatile bool _disposing;
+
+        private readonly object _stateLock = new object();
         private readonly Dictionary<IntPtr, string> _devicePathCache = new Dictionary<IntPtr, string>();
-        private readonly List<RawKeyRecord> _rawQueue = new List<RawKeyRecord>(32);
-        private readonly Dictionary<string, KeyMappingEntry> _mappingByKeyId = new Dictionary<string, KeyMappingEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<IntPtr, string> _deviceNameCache = new Dictionary<IntPtr, string>();
+        private Dictionary<string, KeyMappingEntry> _mappingByKeyId = new Dictionary<string, KeyMappingEntry>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _heldKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private IntPtr _isolatedHandle = IntPtr.Zero;
-        private bool _detectKeyboardMode;
-        private bool _captureKeyMode;
+        private volatile bool _detectKeyboardMode;
+        private volatile bool _captureKeyMode;
+        private volatile bool _debugLogAllKeyboards;
 
-        public event Action<string, string> KeyboardDetected;      // (devicePath, friendlyName)
-        public event Action<string, string> KeyCaptured;           // (keyId, keyName)
+        public event Action<string, string> KeyboardDetected;
+        public event Action<string, string> KeyCaptured;
         public event Action<string> LogMessage;
         public event Action FailsafeTriggered;
+        public event Action DevicesChanged;
 
         public bool IsDetectingKeyboard { get { return _detectKeyboardMode; } }
         public bool IsCapturingKey { get { return _captureKeyMode; } }
+        public bool HookDllLoaded { get { return _kbHookHandle != IntPtr.Zero || _msgHookHandle != IntPtr.Zero; } }
+
+        public bool DebugLogAllKeyboards
+        {
+            get { return _debugLogAllKeyboards; }
+            set { _debugLogAllKeyboards = value; }
+        }
 
         public KeyboardIsolator(Control hostControl, AppConfig config, VoicemeeterBridge vmBridge)
         {
             _hostControl = hostControl;
-            _hwnd = hostControl.Handle;
             _config = config;
             _vmBridge = vmBridge;
             RebuildLookup();
@@ -56,28 +91,42 @@ namespace KeyIsolator
 
         public void Start()
         {
-            RegisterRawInput();
-            InstallHook();
+            InitializeSharedMemory();
+            StartRawInputThread();
+            LoadAndInstallHookDll();
+            InstallFailsafeHook();
             ResolveIsolatedHandle();
+            UpdateSharedActiveFlag();
         }
 
         public void UpdateConfig(AppConfig config)
         {
             _config = config;
-            _isolatedHandle = IntPtr.Zero;
-            _heldKeys.Clear();
+            lock (_stateLock)
+            {
+                _isolatedHandle = IntPtr.Zero;
+                _heldKeys.Clear();
+            }
             RebuildLookup();
             ResolveIsolatedHandle();
+            UpdateSharedActiveFlag();
         }
 
         public void RebuildLookup()
         {
-            _mappingByKeyId.Clear();
-            if (_config == null || _config.Mappings == null) return;
-            foreach (var m in _config.Mappings)
+            var next = new Dictionary<string, KeyMappingEntry>(StringComparer.OrdinalIgnoreCase);
+            var cfg = _config;
+            if (cfg != null && cfg.Mappings != null)
             {
-                if (!string.IsNullOrEmpty(m.KeyId))
-                    _mappingByKeyId[m.KeyId] = m;
+                foreach (var m in cfg.Mappings)
+                {
+                    if (!string.IsNullOrEmpty(m.KeyId))
+                        next[m.KeyId] = m;
+                }
+            }
+            lock (_stateLock)
+            {
+                _mappingByKeyId = next;
             }
         }
 
@@ -85,47 +134,242 @@ namespace KeyIsolator
         {
             _captureKeyMode = false;
             _detectKeyboardMode = true;
-            Log("Waiting for any keypress on the keyboard you want to isolate...");
+            UpdateSharedActiveFlag();
+            Log("Waiting for any keypress on the USB or Bluetooth keyboard you want to isolate...");
         }
 
         public void CancelDetectKeyboard()
         {
             _detectKeyboardMode = false;
+            UpdateSharedActiveFlag();
         }
 
         public void BeginCaptureKey()
         {
             _detectKeyboardMode = false;
             _captureKeyMode = true;
+            UpdateSharedActiveFlag();
             Log("Press any key on your isolated keyboard to capture it...");
         }
 
         public void CancelCaptureKey()
         {
             _captureKeyMode = false;
+            UpdateSharedActiveFlag();
         }
 
         public void ResolveIsolatedHandle()
         {
-            _isolatedHandle = IntPtr.Zero;
-            if (string.IsNullOrEmpty(_config.IsolatedDevicePath)) return;
+            var cfg = _config;
+            string targetPath = cfg != null ? cfg.IsolatedDevicePath : string.Empty;
+            IntPtr found = IntPtr.Zero;
 
             var keyboards = NativeMethods.EnumerateKeyboards();
-            foreach (var kb in keyboards)
+            lock (_stateLock)
             {
-                _devicePathCache[kb.Handle] = kb.DevicePath;
-                if (string.Equals(kb.DevicePath, _config.IsolatedDevicePath, StringComparison.OrdinalIgnoreCase))
+                foreach (var kb in keyboards)
                 {
-                    _isolatedHandle = kb.Handle;
-                    break;
+                    _devicePathCache[kb.Handle] = kb.DevicePath;
+                    _deviceNameCache[kb.Handle] = kb.FriendlyName;
+                    if (!string.IsNullOrEmpty(targetPath) &&
+                        string.Equals(kb.DevicePath, targetPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = kb.Handle;
+                    }
+                }
+                _isolatedHandle = found;
+            }
+        }
+
+        private void InitializeSharedMemory()
+        {
+            _mapHandle = NativeMethods.CreateFileMapping(
+                NativeMethods.INVALID_HANDLE_VALUE,
+                IntPtr.Zero,
+                NativeMethods.PAGE_READWRITE,
+                0,
+                (uint)SharedTotalBytes,
+                SharedMemoryName);
+
+            if (_mapHandle == IntPtr.Zero)
+                throw new InvalidOperationException("CreateFileMapping failed with Win32 error " + Marshal.GetLastWin32Error());
+
+            _sharedPtr = NativeMethods.MapViewOfFile(
+                _mapHandle,
+                NativeMethods.FILE_MAP_ALL_ACCESS,
+                0,
+                0,
+                new UIntPtr((uint)SharedTotalBytes));
+
+            if (_sharedPtr == IntPtr.Zero)
+                throw new InvalidOperationException("MapViewOfFile failed with Win32 error " + Marshal.GetLastWin32Error());
+
+            // Zero initialize then write header magic
+            byte[] zeros = new byte[SharedTotalBytes];
+            Marshal.Copy(zeros, 0, _sharedPtr, SharedTotalBytes);
+            Marshal.WriteInt32(_sharedPtr, 0, unchecked((int)SharedMagic));
+            Thread.MemoryBarrier();
+        }
+
+        private void UpdateSharedActiveFlag()
+        {
+            if (_sharedPtr == IntPtr.Zero) return;
+            var cfg = _config;
+            bool needActive = _detectKeyboardMode || _captureKeyMode ||
+                              (cfg != null && cfg.IsolationEnabled && !string.IsNullOrEmpty(cfg.IsolatedDevicePath));
+            Marshal.WriteInt32(_sharedPtr, 4, needActive ? 1 : 0);
+            Thread.MemoryBarrier();
+        }
+
+        private void PublishRawDecision(ushort vk, ushort scan, bool isExt, bool isUp, bool shouldBlock)
+        {
+            if (_sharedPtr == IntPtr.Zero) return;
+
+            ulong nowMs = NativeMethods.GetTickCount64();
+            ulong nextSeq = _seqCounter + 1;
+            int idx = (int)((nextSeq - 1) & (RingSize - 1));
+            int offset = HeaderBytes + idx * SlotBytes;
+
+            uint flags = (isExt ? FlagExtended : 0u) | (isUp ? FlagUp : 0u) | (shouldBlock ? FlagBlock : 0u);
+
+            // Write slot fields, then seq, then latest_seq with memory barrier for lock-free reader
+            Marshal.WriteInt64(_sharedPtr, offset + 8, unchecked((long)nowMs));
+            Marshal.WriteInt32(_sharedPtr, offset + 16, vk);
+            Marshal.WriteInt32(_sharedPtr, offset + 20, scan);
+            Marshal.WriteInt32(_sharedPtr, offset + 24, unchecked((int)flags));
+            Marshal.WriteInt32(_sharedPtr, offset + 28, 0);
+            Thread.MemoryBarrier();
+            Marshal.WriteInt64(_sharedPtr, offset + 0, unchecked((long)nextSeq));
+
+            if (shouldBlock && !isUp)
+            {
+                Marshal.WriteInt64(_sharedPtr, 16, unchecked((long)(nowMs + 100)));
+                Marshal.WriteInt32(_sharedPtr, 24, vk);
+                Marshal.WriteInt32(_sharedPtr, 28, scan);
+            }
+
+            Thread.MemoryBarrier();
+            _seqCounter = nextSeq;
+            Marshal.WriteInt64(_sharedPtr, 8, unchecked((long)nextSeq));
+        }
+
+        private void StartRawInputThread()
+        {
+            _rawThread = new Thread(RawInputThreadMain)
+            {
+                Name = "KeyIsolator.RawInputThread",
+                IsBackground = true,
+                Priority = ThreadPriority.Highest
+            };
+            _rawThread.SetApartmentState(ApartmentState.STA);
+            _rawThread.Start();
+            _rawThreadReady.Wait(5000);
+        }
+
+        private void RawInputThreadMain()
+        {
+            try
+            {
+                _rawWindow = new RawInputWindow(this);
+                var rid = new NativeMethods.RAWINPUTDEVICE[]
+                {
+                    new NativeMethods.RAWINPUTDEVICE
+                    {
+                        usUsagePage = 0x01, // Generic Desktop
+                        usUsage = 0x06,     // Keyboard
+                        dwFlags = NativeMethods.RIDEV_INPUTSINK | NativeMethods.RIDEV_DEVNOTIFY,
+                        hwndTarget = _rawWindow.Handle
+                    }
+                };
+
+                if (!NativeMethods.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTDEVICE))))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    PostUi(() => Log("[ERROR] RegisterRawInputDevices failed: Win32 error " + err));
+                }
+
+                _rawThreadReady.Set();
+                Application.Run();
+            }
+            catch (Exception ex)
+            {
+                _rawThreadReady.Set();
+                PostUi(() => Log("[ERROR] Raw Input thread crashed: " + ex.Message));
+            }
+            finally
+            {
+                if (_rawWindow != null)
+                {
+                    _rawWindow.DestroyHandle();
+                    _rawWindow = null;
                 }
             }
         }
 
-        /// <summary>
-        /// Must be called from the host form's WndProc whenever m.Msg == WM_INPUT.
-        /// </summary>
-        public void ProcessRawInputMessage(IntPtr lParam)
+        private sealed class RawInputWindow : NativeWindow
+        {
+            private readonly KeyboardIsolator _owner;
+
+            public RawInputWindow(KeyboardIsolator owner)
+            {
+                _owner = owner;
+                var cp = new CreateParams
+                {
+                    Caption = "KeyIsolator_RawInputSink",
+                    Parent = NativeMethods.HWND_MESSAGE
+                };
+                CreateHandle(cp);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == NativeMethods.WM_INPUT)
+                {
+                    _owner.HandleRawInput(m.LParam);
+                    return;
+                }
+                if (m.Msg == NativeMethods.WM_INPUT_DEVICE_CHANGE)
+                {
+                    _owner.HandleDeviceChange(m.WParam.ToInt32(), m.LParam);
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private void HandleDeviceChange(int changeType, IntPtr hDevice)
+        {
+            string path = NativeMethods.GetRawDevicePath(hDevice);
+            string friendly = !string.IsNullOrEmpty(path) ? NativeMethods.GetFriendlyDeviceName(path) : "Keyboard";
+            lock (_stateLock)
+            {
+                if (changeType == NativeMethods.GIDC_ARRIVAL && !string.IsNullOrEmpty(path))
+                {
+                    _devicePathCache[hDevice] = path;
+                    _deviceNameCache[hDevice] = friendly;
+                }
+                else if (changeType == NativeMethods.GIDC_REMOVAL)
+                {
+                    _devicePathCache.Remove(hDevice);
+                    _deviceNameCache.Remove(hDevice);
+                    if (_isolatedHandle == hDevice) _isolatedHandle = IntPtr.Zero;
+                }
+            }
+
+            ResolveIsolatedHandle();
+            PostUi(() =>
+            {
+                if (changeType == NativeMethods.GIDC_ARRIVAL)
+                    Log("[DEVICE CONNECTED] " + friendly);
+                else if (changeType == NativeMethods.GIDC_REMOVAL)
+                    Log("[DEVICE REMOVED] " + friendly);
+
+                var handler = DevicesChanged;
+                if (handler != null) handler();
+            });
+        }
+
+        private void HandleRawInput(IntPtr lParam)
         {
             uint size = 0;
             uint headerSize = (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTHEADER));
@@ -143,47 +387,131 @@ namespace KeyIsolator
                 if (raw.header.dwType != NativeMethods.RIM_TYPEKEYBOARD)
                     return;
 
-                // Synthetic SendInput events arrive with hDevice == IntPtr.Zero; skip them.
-                if (raw.header.hDevice == IntPtr.Zero)
-                    return;
-
                 ushort vk = raw.keyboard.VKey;
-                if (vk == 0xFF) return; // Windows keyboard overrun / prefix sentinel
+                if (vk == 0xFF) return; // Windows prefix / overrun sentinel
 
                 ushort scan = (ushort)(raw.keyboard.MakeCode & 0xFF);
                 bool isE0 = (raw.keyboard.Flags & NativeMethods.RI_KEY_E0) != 0;
                 bool isUp = (raw.keyboard.Flags & NativeMethods.RI_KEY_BREAK) != 0;
 
-                // Ignore fake E0 LShift prefixes emitted by hardware before PrintScreen/Numpad
+                // Ignore fake E0 LShift prefixes emitted before PrintScreen/Numpad
                 if (scan == 0x2A && isE0) return;
 
-                string path = GetCachedDevicePath(raw.header.hDevice);
-
-                long now = Stopwatch.GetTimestamp();
-                PruneOldRawEvents(now);
-
-                _rawQueue.Add(new RawKeyRecord
+                // Synthetic SendInput events arrive with hDevice == IntPtr.Zero: always allow through!
+                if (raw.header.hDevice == IntPtr.Zero)
                 {
-                    DeviceHandle = raw.header.hDevice,
-                    DevicePath = path,
-                    ScanCode = scan,
-                    IsExtended = isE0,
-                    VKey = vk,
-                    IsUp = isUp,
-                    TimestampTicks = now
-                });
+                    PublishRawDecision(vk, scan, isE0, isUp, false);
+                    return;
+                }
 
-                if (_detectKeyboardMode && !isUp && !string.IsNullOrEmpty(path))
+                string path;
+                string friendly;
+                GetCachedDeviceInfo(raw.header.hDevice, out path, out friendly);
+
+                // 1. Keyboard detection mode (works for USB AND Bluetooth!)
+                if (_detectKeyboardMode)
                 {
-                    _detectKeyboardMode = false;
-                    string friendly = NativeMethods.GetFriendlyDeviceName(path);
-                    _isolatedHandle = raw.header.hDevice;
-                    string capturedPath = path;
-                    _hostControl.BeginInvoke(new Action(() =>
+                    PublishRawDecision(vk, scan, isE0, isUp, true);
+                    if (!isUp && !string.IsNullOrEmpty(path))
                     {
-                        var handler = KeyboardDetected;
-                        if (handler != null) handler(capturedPath, friendly);
-                    }));
+                        _detectKeyboardMode = false;
+                        lock (_stateLock) { _isolatedHandle = raw.header.hDevice; }
+                        UpdateSharedActiveFlag();
+                        string capPath = path;
+                        string capFriendly = friendly;
+                        PostUi(() =>
+                        {
+                            var handler = KeyboardDetected;
+                            if (handler != null) handler(capPath, capFriendly);
+                        });
+                    }
+                    return;
+                }
+
+                string keyId = KeyCatalog.MakeKeyId(scan, isE0);
+                string keyName = KeyCatalog.GetDisplayName(keyId, vk);
+                bool isIsolated = IsIsolatedDevice(raw.header.hDevice, path);
+
+                // Optional diagnostic monitor so user can verify both keyboards live
+                if (_debugLogAllKeyboards && !isUp)
+                {
+                    string tag = isIsolated ? "ISOLATED" : "OTHER";
+                    string msg = string.Format("[{0}] {1} -> {2} ({3})", tag, friendly, keyName, keyId);
+                    PostUi(() => Log(msg));
+                }
+
+                if (!isIsolated)
+                {
+                    PublishRawDecision(vk, scan, isE0, isUp, false);
+                    return;
+                }
+
+                // 2. Capture key mode for isolated keyboard
+                if (_captureKeyMode)
+                {
+                    PublishRawDecision(vk, scan, isE0, isUp, true);
+                    if (!isUp)
+                    {
+                        _captureKeyMode = false;
+                        UpdateSharedActiveFlag();
+                        string capId = keyId;
+                        string capName = keyName;
+                        PostUi(() =>
+                        {
+                            var handler = KeyCaptured;
+                            if (handler != null) handler(capId, capName);
+                        });
+                    }
+                    return;
+                }
+
+                var cfg = _config;
+                if (cfg == null || !cfg.IsolationEnabled)
+                {
+                    PublishRawDecision(vk, scan, isE0, isUp, false);
+                    return;
+                }
+
+                // 3. Active isolation for this keyboard
+                KeyMappingEntry entry;
+                bool alreadyHeld;
+                lock (_stateLock)
+                {
+                    _mappingByKeyId.TryGetValue(keyId, out entry);
+                    if (!isUp)
+                        alreadyHeld = !_heldKeys.Add(keyId);
+                    else
+                    {
+                        _heldKeys.Remove(keyId);
+                        alreadyHeld = false;
+                    }
+                }
+
+                bool shouldBlock = (entry != null) || cfg.BlockUnmappedKeys;
+                PublishRawDecision(vk, scan, isE0, isUp, shouldBlock);
+
+                if (!shouldBlock) return;
+
+                if (entry == null)
+                {
+                    if (!isUp && (!cfg.IgnoreKeyAutoRepeat || !alreadyHeld))
+                    {
+                        string kn = keyName;
+                        PostUi(() => Log("[BLOCKED] " + kn + " (unmapped)"));
+                    }
+                    return;
+                }
+
+                if (!isUp)
+                {
+                    if (alreadyHeld && cfg.IgnoreKeyAutoRepeat) return;
+                    KeyMappingEntry capturedEntry = entry;
+                    PostUi(() => ExecuteMappingDown(capturedEntry));
+                }
+                else
+                {
+                    KeyMappingEntry capturedEntry = entry;
+                    PostUi(() => ExecuteMappingUp(capturedEntry));
                 }
             }
             finally
@@ -192,132 +520,149 @@ namespace KeyIsolator
             }
         }
 
-        private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        private void LoadAndInstallHookDll()
         {
-            if (nCode < 0)
-                return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
-
-            var info = (NativeMethods.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
-
-            // Never intercept injected input (including our own F13-F24 SendInput output)
-            if ((info.flags & NativeMethods.LLKHF_INJECTED) != 0 || info.dwExtraInfo == NativeMethods.MAGIC_EXTRA_INFO)
-                return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
-
-            int msgId = wParam.ToInt32();
-            bool isUp = (msgId == NativeMethods.WM_KEYUP || msgId == NativeMethods.WM_SYSKEYUP || (info.flags & NativeMethods.LLKHF_UP) != 0);
-
-            // Emergency fail-safe: Ctrl+Alt+Shift+Pause immediately disables isolation from ANY keyboard
-            if (!isUp && info.vkCode == 0x13 && IsModifierDown(KeyCatalog.VK_CONTROL) && IsModifierDown(KeyCatalog.VK_MENU) && IsModifierDown(KeyCatalog.VK_SHIFT))
+            try
             {
-                if (_config.IsolationEnabled)
+                string dllPath = ExtractOrLocateHookDll();
+                if (string.IsNullOrEmpty(dllPath))
                 {
-                    _config.IsolationEnabled = false;
-                    _heldKeys.Clear();
-                    _hostControl.BeginInvoke(new Action(() =>
-                    {
-                        Log("[FAILSAFE] Isolation paused via Ctrl+Alt+Shift+Pause.");
-                        var handler = FailsafeTriggered;
-                        if (handler != null) handler();
-                    }));
+                    Log("[WARNING] KeyIsolatorHook64.dll not found — key detection works, but blocking in desktop apps requires the hook DLL.");
+                    return;
                 }
-                return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
-            }
 
-            bool needCorrelation = _detectKeyboardMode || _captureKeyMode || (_config.IsolationEnabled && !string.IsNullOrEmpty(_config.IsolatedDevicePath));
-            if (!needCorrelation)
-                return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
-
-            ushort scan = (ushort)(info.scanCode & 0xFF);
-            bool isExt = (info.flags & NativeMethods.LLKHF_EXTENDED) != 0;
-            ushort vk = (ushort)(info.vkCode & 0xFFFF);
-
-            // Match this hook event to the corresponding WM_INPUT event (pumping WM_INPUT synchronously if needed)
-            bool wasDetecting = _detectKeyboardMode;
-            RawKeyRecord matched;
-            bool found = TryFindAndConsumeRawEvent(scan, isExt, vk, isUp, out matched);
-
-            if (wasDetecting || _detectKeyboardMode)
-            {
-                // Swallow the key tap used during detection so it doesn't type into anything
-                return (IntPtr)1;
-            }
-
-            if (!found)
-                return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
-
-            if (!IsIsolatedDevice(matched.DeviceHandle, matched.DevicePath))
-                return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
-
-            // Key belongs to the isolated keyboard!
-            string keyId = KeyCatalog.MakeKeyId(scan, isExt);
-            string keyName = KeyCatalog.GetDisplayName(keyId, vk);
-
-            if (_captureKeyMode)
-            {
-                if (!isUp)
+                _hookDllHandle = NativeMethods.LoadLibrary(dllPath);
+                if (_hookDllHandle == IntPtr.Zero)
                 {
-                    _captureKeyMode = false;
-                    _hostControl.BeginInvoke(new Action(() =>
-                    {
-                        var handler = KeyCaptured;
-                        if (handler != null) handler(keyId, keyName);
-                    }));
+                    Log("[WARNING] Failed to load hook DLL (Win32 error " + Marshal.GetLastWin32Error() + ").");
+                    return;
                 }
-                return (IntPtr)1;
-            }
 
-            KeyMappingEntry entry;
-            _mappingByKeyId.TryGetValue(keyId, out entry);
-
-            if (entry == null)
-            {
-                if (_config.BlockUnmappedKeys)
+                IntPtr pInstall = NativeMethods.GetProcAddress(_hookDllHandle, "InstallGlobalHooks");
+                IntPtr pUninstall = NativeMethods.GetProcAddress(_hookDllHandle, "UninstallGlobalHooks");
+                if (pInstall == IntPtr.Zero || pUninstall == IntPtr.Zero)
                 {
-                    if (!isUp && (!_config.IgnoreKeyAutoRepeat || _heldKeys.Add(keyId)))
+                    Log("[WARNING] Hook DLL missing required exports.");
+                    return;
+                }
+
+                var install = (InstallGlobalHooksDelegate)Marshal.GetDelegateForFunctionPointer(pInstall, typeof(InstallGlobalHooksDelegate));
+                _uninstallHooks = (UninstallGlobalHooksDelegate)Marshal.GetDelegateForFunctionPointer(pUninstall, typeof(UninstallGlobalHooksDelegate));
+
+                int ok = install(out _kbHookHandle, out _msgHookHandle);
+                if (ok != 0)
+                {
+                    Log("Global WH_KEYBOARD + WH_GETMESSAGE isolation hooks active.");
+                }
+                else
+                {
+                    Log("[WARNING] InstallGlobalHooks returned 0 (Win32 error " + Marshal.GetLastWin32Error() + ").");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("[WARNING] Hook DLL init error: " + ex.Message);
+            }
+        }
+
+        private static string ExtractOrLocateHookDll()
+        {
+            // 1. Check next to KeyIsolator.exe first
+            string sideBySide = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "KeyIsolatorHook64.dll");
+            if (File.Exists(sideBySide))
+                return sideBySide;
+
+            // 2. Extract embedded resource into %LOCALAPPDATA%\KeyIsolator\
+            Assembly asm = Assembly.GetExecutingAssembly();
+            using (Stream stream = asm.GetManifestResourceStream("KeyIsolatorHook64.dll"))
+            {
+                if (stream == null) return null;
+
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "KeyIsolator");
+                Directory.CreateDirectory(dir);
+                string target = Path.Combine(dir, "KeyIsolatorHook64_v11.dll");
+
+                byte[] payload = new byte[stream.Length];
+                int readTotal = 0;
+                while (readTotal < payload.Length)
+                {
+                    int n = stream.Read(payload, readTotal, payload.Length - readTotal);
+                    if (n <= 0) break;
+                    readTotal += n;
+                }
+
+                try
+                {
+                    bool needWrite = !File.Exists(target) || new FileInfo(target).Length != payload.Length;
+                    if (needWrite)
+                        File.WriteAllBytes(target, payload);
+                }
+                catch
+                {
+                    // If already loaded by another process, reuse existing file if present
+                    if (!File.Exists(target)) return null;
+                }
+
+                return target;
+            }
+        }
+
+        private void InstallFailsafeHook()
+        {
+            _failsafeHookDelegate = FailsafeHookCallback;
+            using (Process proc = Process.GetCurrentProcess())
+            using (ProcessModule mod = proc.MainModule)
+            {
+                IntPtr hMod = NativeMethods.GetModuleHandle(mod != null ? mod.ModuleName : null);
+                _failsafeHookHandle = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _failsafeHookDelegate, hMod, 0);
+            }
+        }
+
+        /// <summary>
+        /// Strictly read-only fail-safe listener: NEVER returns non-zero so WM_INPUT is never suppressed.
+        /// </summary>
+        private IntPtr FailsafeHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int msgId = wParam.ToInt32();
+                if (msgId == NativeMethods.WM_KEYDOWN || msgId == NativeMethods.WM_SYSKEYDOWN)
+                {
+                    var info = (NativeMethods.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
+                    if (info.vkCode == 0x13 && IsModifierDown(KeyCatalog.VK_CONTROL) && IsModifierDown(KeyCatalog.VK_MENU) && IsModifierDown(KeyCatalog.VK_SHIFT))
                     {
-                        string kn = keyName;
-                        _hostControl.BeginInvoke(new Action(() => Log("[BLOCKED] " + kn + " (unmapped)")));
+                        var cfg = _config;
+                        if (cfg != null && cfg.IsolationEnabled)
+                        {
+                            cfg.IsolationEnabled = false;
+                            lock (_stateLock) { _heldKeys.Clear(); }
+                            UpdateSharedActiveFlag();
+                            PostUi(() =>
+                            {
+                                Log("[FAILSAFE] Isolation paused via Ctrl+Alt+Shift+Pause.");
+                                var handler = FailsafeTriggered;
+                                if (handler != null) handler();
+                            });
+                        }
                     }
-                    else if (isUp)
-                    {
-                        _heldKeys.Remove(keyId);
-                    }
-                    return (IntPtr)1;
                 }
-                return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
             }
-
-            // Key is mapped -> always block its native keystroke
-            if (!isUp)
-            {
-                bool alreadyHeld = !_heldKeys.Add(keyId);
-                if (alreadyHeld && _config.IgnoreKeyAutoRepeat)
-                    return (IntPtr)1;
-
-                KeyMappingEntry capturedEntry = entry;
-                _hostControl.BeginInvoke(new Action(() => ExecuteMappingDown(capturedEntry)));
-            }
-            else
-            {
-                _heldKeys.Remove(keyId);
-                KeyMappingEntry capturedEntry = entry;
-                _hostControl.BeginInvoke(new Action(() => ExecuteMappingUp(capturedEntry)));
-            }
-
-            return (IntPtr)1;
+            return NativeMethods.CallNextHookEx(_failsafeHookHandle, nCode, wParam, lParam);
         }
 
         public void ExecuteMappingTest(KeyMappingEntry entry)
         {
             if (entry == null) return;
+            var cfg = _config;
             if (entry.ActionType == ActionKind.VoicemeeterMacroButton)
             {
                 string detail;
-                // For Test button in UI, use PulseTap if currently in PushHold so button doesn't stay stuck down
-                var mode = _config.VoicemeeterMode == VoicemeeterTriggerMode.PushHold
+                var mode = cfg.VoicemeeterMode == VoicemeeterTriggerMode.PushHold
                     ? VoicemeeterTriggerMode.PulseTap
-                    : _config.VoicemeeterMode;
-                bool ok = _vmBridge.TriggerButtonDown(entry.VoicemeeterButton, mode, _config.VoicemeeterPulseMs, out detail);
+                    : cfg.VoicemeeterMode;
+                bool ok = _vmBridge.TriggerButtonDown(entry.VoicemeeterButton, mode, cfg.VoicemeeterPulseMs, out detail);
                 Log((ok ? "[TEST OK] " : "[TEST ERR] ") + entry.KeyName + " -> " + detail);
             }
             else if (entry.ActionType == ActionKind.Hotkey)
@@ -333,12 +678,13 @@ namespace KeyIsolator
 
         private void ExecuteMappingDown(KeyMappingEntry entry)
         {
+            var cfg = _config;
             switch (entry.ActionType)
             {
                 case ActionKind.VoicemeeterMacroButton:
                 {
                     string detail;
-                    bool ok = _vmBridge.TriggerButtonDown(entry.VoicemeeterButton, _config.VoicemeeterMode, _config.VoicemeeterPulseMs, out detail);
+                    bool ok = _vmBridge.TriggerButtonDown(entry.VoicemeeterButton, cfg.VoicemeeterMode, cfg.VoicemeeterPulseMs, out detail);
                     Log((ok ? "[BLOCKED] " : "[VM ERR] ") + entry.KeyName + " -> " + detail);
                     break;
                 }
@@ -376,16 +722,12 @@ namespace KeyIsolator
             if (slot.Shift) modVks.Add(useRight ? KeyCatalog.VK_RSHIFT : KeyCatalog.VK_LSHIFT);
 
             var inputs = new List<NativeMethods.INPUT>(modVks.Count * 2 + 2);
-
-            // Press modifiers
             for (int i = 0; i < modVks.Count; i++)
                 inputs.Add(BuildKeyInput(modVks[i], false));
 
-            // Tap F13..F24
             inputs.Add(BuildKeyInput(slot.TargetVk, false));
             inputs.Add(BuildKeyInput(slot.TargetVk, true));
 
-            // Release modifiers in reverse order
             for (int i = modVks.Count - 1; i >= 0; i--)
                 inputs.Add(BuildKeyInput(modVks[i], true));
 
@@ -418,116 +760,46 @@ namespace KeyIsolator
             };
         }
 
-        private bool TryFindAndConsumeRawEvent(ushort scan, bool isExt, ushort vk, bool isUp, out RawKeyRecord matched)
-        {
-            // First drain any already-queued WM_INPUT messages
-            DrainRawInputQueue();
-            if (TryPopRawEvent(scan, isExt, vk, isUp, out matched))
-                return true;
-
-            // WM_INPUT occasionally trails WH_KEYBOARD_LL by ~0.1-2ms; wait briefly (max 8ms)
-            long start = Stopwatch.GetTimestamp();
-            long maxTicks = (Stopwatch.Frequency * 8) / 1000;
-            while (Stopwatch.GetTimestamp() - start < maxTicks)
-            {
-                if (DrainRawInputQueue() && TryPopRawEvent(scan, isExt, vk, isUp, out matched))
-                    return true;
-                Thread.SpinWait(60);
-            }
-
-            matched = default(RawKeyRecord);
-            return false;
-        }
-
-        private bool DrainRawInputQueue()
-        {
-            bool any = false;
-            NativeMethods.MSG msg;
-            while (NativeMethods.PeekMessage(out msg, _hwnd, NativeMethods.WM_INPUT, NativeMethods.WM_INPUT, NativeMethods.PM_REMOVE))
-            {
-                ProcessRawInputMessage(msg.lParam);
-                any = true;
-            }
-            return any;
-        }
-
-        private bool TryPopRawEvent(ushort scan, bool isExt, ushort vk, bool isUp, out RawKeyRecord matched)
-        {
-            long now = Stopwatch.GetTimestamp();
-            PruneOldRawEvents(now);
-
-            // Pass 1: exact match on scanCode + extended + up/down
-            for (int i = 0; i < _rawQueue.Count; i++)
-            {
-                var r = _rawQueue[i];
-                if (r.IsUp == isUp && r.ScanCode == scan && r.IsExtended == isExt)
-                {
-                    matched = r;
-                    _rawQueue.RemoveAt(i);
-                    return true;
-                }
-            }
-
-            // Pass 2: fallback match on normalized VKey + up/down (handles Pause/Shift/Ctrl VK quirks)
-            ushort normVk = NormalizeModifierVk(vk);
-            for (int i = 0; i < _rawQueue.Count; i++)
-            {
-                var r = _rawQueue[i];
-                if (r.IsUp == isUp && NormalizeModifierVk(r.VKey) == normVk)
-                {
-                    matched = r;
-                    _rawQueue.RemoveAt(i);
-                    return true;
-                }
-            }
-
-            matched = default(RawKeyRecord);
-            return false;
-        }
-
-        private static ushort NormalizeModifierVk(ushort vk)
-        {
-            if (vk == KeyCatalog.VK_LSHIFT || vk == KeyCatalog.VK_RSHIFT) return KeyCatalog.VK_SHIFT;
-            if (vk == KeyCatalog.VK_LCONTROL || vk == KeyCatalog.VK_RCONTROL) return KeyCatalog.VK_CONTROL;
-            if (vk == KeyCatalog.VK_LMENU || vk == KeyCatalog.VK_RMENU) return KeyCatalog.VK_MENU;
-            return vk;
-        }
-
-        private void PruneOldRawEvents(long nowTicks)
-        {
-            long maxAge = (Stopwatch.Frequency * 120) / 1000; // 120ms
-            for (int i = _rawQueue.Count - 1; i >= 0; i--)
-            {
-                if (nowTicks - _rawQueue[i].TimestampTicks > maxAge)
-                    _rawQueue.RemoveAt(i);
-            }
-        }
-
         private bool IsIsolatedDevice(IntPtr hDevice, string devicePath)
         {
-            if (_isolatedHandle != IntPtr.Zero && hDevice == _isolatedHandle)
-                return true;
-
-            if (!string.IsNullOrEmpty(_config.IsolatedDevicePath) &&
-                string.Equals(devicePath, _config.IsolatedDevicePath, StringComparison.OrdinalIgnoreCase))
+            lock (_stateLock)
             {
-                _isolatedHandle = hDevice;
-                return true;
-            }
+                if (_isolatedHandle != IntPtr.Zero && hDevice == _isolatedHandle)
+                    return true;
 
-            return false;
+                var cfg = _config;
+                if (cfg != null && !string.IsNullOrEmpty(cfg.IsolatedDevicePath) &&
+                    string.Equals(devicePath, cfg.IsolatedDevicePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    _isolatedHandle = hDevice;
+                    return true;
+                }
+                return false;
+            }
         }
 
-        private string GetCachedDevicePath(IntPtr hDevice)
+        private void GetCachedDeviceInfo(IntPtr hDevice, out string path, out string friendly)
         {
-            string path;
-            if (_devicePathCache.TryGetValue(hDevice, out path))
-                return path;
+            lock (_stateLock)
+            {
+                if (_devicePathCache.TryGetValue(hDevice, out path))
+                {
+                    if (!_deviceNameCache.TryGetValue(hDevice, out friendly))
+                        friendly = NativeMethods.GetFriendlyDeviceName(path);
+                    return;
+                }
+            }
 
             path = NativeMethods.GetRawDevicePath(hDevice);
+            friendly = NativeMethods.GetFriendlyDeviceName(path);
             if (!string.IsNullOrEmpty(path))
-                _devicePathCache[hDevice] = path;
-            return path;
+            {
+                lock (_stateLock)
+                {
+                    _devicePathCache[hDevice] = path;
+                    _deviceNameCache[hDevice] = friendly;
+                }
+            }
         }
 
         private static bool IsModifierDown(int vk)
@@ -535,40 +807,17 @@ namespace KeyIsolator
             return (NativeMethods.GetAsyncKeyState(vk) & 0x8000) != 0;
         }
 
-        private void RegisterRawInput()
+        private void PostUi(Action action)
         {
-            var rid = new NativeMethods.RAWINPUTDEVICE[]
+            if (_disposing || _hostControl == null || _hostControl.IsDisposed || !_hostControl.IsHandleCreated)
+                return;
+            try
             {
-                new NativeMethods.RAWINPUTDEVICE
-                {
-                    usUsagePage = 0x01, // Generic Desktop Controls
-                    usUsage = 0x06,     // Keyboard
-                    dwFlags = NativeMethods.RIDEV_INPUTSINK,
-                    hwndTarget = _hwnd
-                }
-            };
-
-            if (!NativeMethods.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTDEVICE))))
-            {
-                int err = Marshal.GetLastWin32Error();
-                throw new InvalidOperationException("RegisterRawInputDevices failed with Win32 error " + err);
+                _hostControl.BeginInvoke(action);
             }
-        }
-
-        private void InstallHook()
-        {
-            _hookProcDelegate = HookCallback;
-            using (Process proc = Process.GetCurrentProcess())
-            using (ProcessModule mod = proc.MainModule)
+            catch
             {
-                IntPtr hMod = NativeMethods.GetModuleHandle(mod != null ? mod.ModuleName : null);
-                _hookHandle = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _hookProcDelegate, hMod, 0);
-            }
-
-            if (_hookHandle == IntPtr.Zero)
-            {
-                int err = Marshal.GetLastWin32Error();
-                throw new InvalidOperationException("SetWindowsHookEx failed with Win32 error " + err);
+                // Form closing
             }
         }
 
@@ -580,10 +829,48 @@ namespace KeyIsolator
 
         public void Dispose()
         {
-            if (_hookHandle != IntPtr.Zero)
+            _disposing = true;
+
+            if (_sharedPtr != IntPtr.Zero)
             {
-                NativeMethods.UnhookWindowsHookEx(_hookHandle);
-                _hookHandle = IntPtr.Zero;
+                Marshal.WriteInt32(_sharedPtr, 4, 0); // active = 0
+                Thread.MemoryBarrier();
+            }
+
+            if (_uninstallHooks != null && (_kbHookHandle != IntPtr.Zero || _msgHookHandle != IntPtr.Zero))
+            {
+                try { _uninstallHooks(_kbHookHandle, _msgHookHandle); } catch { }
+                _kbHookHandle = IntPtr.Zero;
+                _msgHookHandle = IntPtr.Zero;
+            }
+
+            if (_failsafeHookHandle != IntPtr.Zero)
+            {
+                NativeMethods.UnhookWindowsHookEx(_failsafeHookHandle);
+                _failsafeHookHandle = IntPtr.Zero;
+            }
+
+            if (_rawWindow != null && _rawWindow.Handle != IntPtr.Zero)
+            {
+                try { NativeMethods.PostMessage(_rawWindow.Handle, 0x0012 /* WM_QUIT */, IntPtr.Zero, IntPtr.Zero); } catch { }
+            }
+
+            if (_hookDllHandle != IntPtr.Zero)
+            {
+                try { NativeMethods.FreeLibrary(_hookDllHandle); } catch { }
+                _hookDllHandle = IntPtr.Zero;
+            }
+
+            if (_sharedPtr != IntPtr.Zero)
+            {
+                NativeMethods.UnmapViewOfFile(_sharedPtr);
+                _sharedPtr = IntPtr.Zero;
+            }
+
+            if (_mapHandle != IntPtr.Zero)
+            {
+                NativeMethods.CloseHandle(_mapHandle);
+                _mapHandle = IntPtr.Zero;
             }
         }
     }
